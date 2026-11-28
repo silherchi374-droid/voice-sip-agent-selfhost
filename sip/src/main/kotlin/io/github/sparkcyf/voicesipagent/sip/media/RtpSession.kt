@@ -27,8 +27,23 @@ class RtpSession(
     val socket: DatagramSocket,
     params: RtpParams,
     private val onDtmf: (Char, Int) -> Unit,
+    /**
+     * Called when the peer's real RTP address is learned (see [receiveLoop]): the address
+     * the peer's packets actually come from, and the address its SDP advertised.
+     * Only invoked when they differ. Null = nobody cares.
+     */
+    private val onRemoteLearned: ((learned: InetSocketAddress, advertised: InetSocketAddress) -> Unit)? = null,
 ) : MediaPort {
     @Volatile private var params = params
+    /**
+     * Symmetric RTP (RFC 4961): the address:port the peer's packets actually arrive from.
+     * The SDP address may be an ICE srflx / CGNAT address that is not reachable from here
+     * (e.g. a phone on our hotspot LAN whose SDP advertises the carrier's public address),
+     * while its packets arrive from its real socket. We learn the send destination from the
+     * first decodable packet and then enforce the learned source. Null until the first packet.
+     * Reset by [update] (a new SDP answer means a new remote: re-learn).
+     */
+    @Volatile private var learnedRemote: InetSocketAddress? = null
     private val ssrc = SecureRandom().nextInt()
     private var seq = SecureRandom().nextInt(0xffff)
     private var ts = SecureRandom().nextInt().toLong() and 0xffffffffL
@@ -61,7 +76,41 @@ class RtpSession(
 
     fun update(newParams: RtpParams) {
         params = newParams
+        // A new SDP answer means a new remote: forget what the old one taught us; the
+        // next packet re-learns. Without this a re-INVITE would keep enforcing a stale source.
+        learnedRemote = null
     }
+
+    /**
+     * Symmetric-RTP source handling (RFC 4961), extracted so unit tests can exercise it
+     * without any UDP I/O: given the source of an incoming packet and its payload type,
+     * decide whether to accept it. The first decodable packet teaches us the peer's real
+     * socket (the SDP address can be an ICE srflx / CGNAT address that is not reachable,
+     * e.g. the iPhone on our hotspot LAN advertises the carrier's public address while
+     * its packets arrive from its real LAN socket); afterwards only the learned source is
+     * accepted, so a stranger cannot inject audio mid-call. A packet whose payload type
+     * is not one we negotiated can neither be decoded nor trusted to identify the peer,
+     * so it never teaches us. Returns true to accept the packet, false to drop it.
+     */
+    internal fun acceptPacket(src: InetSocketAddress, payloadType: Int): Boolean {
+        val p = params
+        val learned = learnedRemote
+        if (learned == null) {
+            if (payloadType != p.payloadType && payloadType != p.codec.payloadType && payloadType != p.telephoneEventPt) return false
+            learnedRemote = src
+            if (src != p.remote) {
+                // Assign directly (not via update()): update() resets learnedRemote,
+                // which would undo the learning we just did.
+                params = p.copy(remote = src)
+                onRemoteLearned?.invoke(src, p.remote)
+            }
+            return true
+        }
+        return src.address == learned.address || isSameHostFallback(src.address, learned.address)
+    }
+
+    /** Where this session currently sends RTP (the learned address once known, else the SDP one). */
+    val currentRemote: InetSocketAddress get() = params.remote
 
     override val isClockSource: Boolean get() = false
     override fun setClockListener(listener: FrameClockListener?) {}
@@ -142,10 +191,10 @@ class RtpSession(
             } catch (_: Exception) {
                 continue
             }
-            val p = params
             val len = pkt.length
             if (len < 12 || (buf[0].toInt() and 0xc0) != 0x80) continue
-            if (pkt.address != p.remote.address && !isSameHostFallback(pkt.address, p.remote.address)) continue
+            if (!acceptPacket(InetSocketAddress(pkt.address, pkt.port), buf[1].toInt() and 0x7f)) continue
+            val p = params
             val cc = buf[0].toInt() and 0x0f
             val hasExt = (buf[0].toInt() and 0x10) != 0
             val hasPad = (buf[0].toInt() and 0x20) != 0
