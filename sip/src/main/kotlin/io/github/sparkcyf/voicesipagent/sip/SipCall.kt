@@ -63,6 +63,8 @@ internal class SipCall(
     private var rtpSocket: DatagramSocket? = null
     private var rtp: RtpSession? = null
     private var rtpParams: RtpParams? = null
+    /** Last RTP counters, kept after the session is torn down so finish() can report them. */
+    private var lastMediaStats: String = "no media"
     private val sdpSessionId = ua.newSdpSessionId()
     private var sdpVersion = 0L
     private var finished = false
@@ -235,7 +237,8 @@ internal class SipCall(
             }
             ringTimer?.cancel(false)
             startMedia(paramsFor(answer, codec))
-            log.info("call $id connected (${codec.name})")
+            log.info("call $id connected (${codec.name}): SDP answer ${answer.address}:${answer.port} " +
+                "dir=${answer.direction} send=${rtpParams?.sendEnabled} (our SDP ${ua.localIp}:${rtpSocket?.localPort})")
             transition(LegState.CONNECTED)
             publishMedia(rtp)
             return
@@ -353,7 +356,8 @@ internal class SipCall(
         awaitingAck = tx
         tx.respond(resp)
         startMedia(paramsFor(sdp, codec))
-        log.info("call $id answered (${codec.name})")
+        log.info("call $id answered (${codec.name}): SDP offer ${sdp.address}:${sdp.port} " +
+            "dir=${sdp.direction} send=${rtpParams?.sendEnabled} (our SDP ${ua.localIp}:${rtpSocket?.localPort})")
         transition(LegState.CONNECTED)
         publishMedia(rtp)
     }
@@ -476,6 +480,7 @@ internal class SipCall(
 
     private fun end(cause: HangupCause) {
         ringTimer?.cancel(false)
+        lastMediaStats = mediaStats
         stopMedia()
         transition(LegState.ENDED, cause)
     }
@@ -483,6 +488,8 @@ internal class SipCall(
     private fun finish() {
         if (finished) return
         finished = true
+        if (rtp != null) lastMediaStats = mediaStats
+        log.info("call $id finished: $lastMediaStats")
         ringTimer?.cancel(false)
         stopMedia()
         rtpSocket?.close()
@@ -517,7 +524,9 @@ internal class SipCall(
             return
         }
         val sock = rtpSocket ?: return
-        rtp = RtpSession(sock, p) { d, ms -> publishDtmf(d, ms) }.also { it.start() }
+        rtp = RtpSession(sock, p, { d, ms -> publishDtmf(d, ms) }) { learned, advertised ->
+            log.info("call $id: RTP remote learned $learned (SDP said $advertised)")
+        }.also { it.start() }
     }
 
     private fun stopMedia() {
@@ -544,5 +553,5 @@ internal class SipCall(
 
     /** Diagnostics for UIs and logs. */
     val mediaStats: String
-        get() = rtp?.let { "rtp tx=${it.packetsSent} rx=${it.packetsReceived} underruns=${it.jitterUnderruns}" } ?: "no media"
+        get() = rtp?.let { "rtp tx=${it.packetsSent} rx=${it.packetsReceived} underruns=${it.jitterUnderruns} remote=${it.currentRemote}" } ?: "no media"
 }
