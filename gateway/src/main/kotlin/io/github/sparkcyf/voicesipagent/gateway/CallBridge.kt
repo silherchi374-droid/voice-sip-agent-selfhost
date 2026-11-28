@@ -278,6 +278,7 @@ class CallBridge(
         if (b.state == LegState.CONNECTED && a.state < LegState.CONNECTED && !s.inboundAnswerRequested) {
             // Answer is asynchronous: media callbacks can arrive before acceptance is confirmed.
             s.inboundAnswerRequested = true
+            log("$s: SIP leg connected; answering inbound ${a.kind} leg")
             a.answer()
         }
         if (a.state == LegState.CONNECTED && b.state == LegState.CONNECTED) {
