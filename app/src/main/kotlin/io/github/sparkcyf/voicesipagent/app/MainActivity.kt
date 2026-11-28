@@ -113,7 +113,9 @@ class MainActivity : DialerRoleActivity() {
                     drawerState = drawerState,
                     drawerContent = {
                         ModalDrawerSheet {
-                            Text(t("Доп. функции", "More features", "ميزات إضافية"),
+                            // Hard-coded bilingual header (not t()): a stored "ru" ui_lang
+                            // must not be able to hide the drawer title in Russian.
+                            Text("ميزات إضافية (Additional features)",
                                 style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(16.dp))
                             MoreFeature.entries.forEach { f ->
                                 NavigationDrawerItem(
