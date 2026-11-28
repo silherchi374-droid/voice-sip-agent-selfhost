@@ -242,11 +242,27 @@ class CellularLeg internal constructor(
 
     override fun answer() {
         main.post {
-            if (stopping || !endpoint.owns(this)) return@post
-            val c = call ?: return@post
+            // The bridge only asks once (it sets inboundAnswerRequested first), so a skipped
+            // answer is never retried: log the reason instead of failing silently, or the
+            // GSM caller keeps hearing ringback with no trace of why.
+            if (stopping) {
+                endpoint.log("cell $id answer skipped: stopping")
+                return@post
+            }
+            if (!endpoint.owns(this)) {
+                endpoint.log("cell $id answer skipped: not owned by endpoint")
+                return@post
+            }
+            val c = call
+            if (c == null) {
+                endpoint.log("cell $id answer skipped: no telecom call bound yet")
+                return@post
+            }
             if (c.telecomState == Call.STATE_RINGING) {
                 answerRequested = true
                 c.answer(VideoProfile.STATE_AUDIO_ONLY)
+            } else {
+                endpoint.log("cell $id answer skipped: telecom state=${c.telecomState} (need RINGING=${Call.STATE_RINGING})")
             }
         }
     }
