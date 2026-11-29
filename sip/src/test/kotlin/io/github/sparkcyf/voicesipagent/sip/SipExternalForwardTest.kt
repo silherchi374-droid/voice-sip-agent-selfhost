@@ -28,15 +28,22 @@ class SipExternalForwardTest {
         override fun warn(msg: String, t: Throwable?) {}
     }
 
-    private fun gatewayUa() = SipUserAgent(
+    private fun gatewayUa(recLog: SipLog = log) = SipUserAgent(
         SipConfig(
             SipAccount("127.0.0.1", 5060, "gateway", ""),
             serverMode = true,
             registrarPassword = "",
             localPort = 0,
         ),
-        log,
+        recLog,
     )
+
+    /** A [SipLog] that records info lines, so a test can assert the gateway logged something. */
+    private class RecordingLog : SipLog {
+        val lines = java.util.Collections.synchronizedList(mutableListOf<String>())
+        override fun info(msg: String) { lines.add(msg) }
+        override fun warn(msg: String, t: Throwable?) { lines.add("WARN $msg") }
+    }
 
     /** A plain client-mode UA playing the far side (e.g. Linphone's server + a registered user). */
     private fun farSideUa(gatewayPort: Int, onInvite: (CallLeg) -> Unit) = SipUserAgent(
@@ -150,6 +157,65 @@ class SipExternalForwardTest {
             assertTrue("empty-host target must fail at once", awaitState(out2, LegState.ENDED, 5))
             assertEquals(HangupCause.UNAVAILABLE, out2.endCause)
         } finally {
+            gateway.stop()
+        }
+    }
+
+    @Test
+    fun externalInviteRetransmittedWhileRinging() {
+        // NAT keepalive: while the forward INVITE is unanswered the gateway must re-send it
+        // every 15 s, or a CGNAT mapping can expire during the push-wake + answer delay and
+        // the 200 OK can never come back. The far side never answers here; the log line is
+        // the assertion.
+        val recLog = RecordingLog()
+        val gateway = gatewayUa(recLog)
+        startServer(gateway)
+        val far = farSideUa(gateway.localPort) { /* hold the leg: ring, never answer */ }
+        try {
+            far.start()
+            Thread.sleep(500)
+            val out = gateway.dialExternal("sip:alice@127.0.0.1:${far.localPort}", Party("21629154710"))
+            assertTrue("external leg did not start ringing", awaitState(out, LegState.PROCEEDING, 5))
+            val end = System.currentTimeMillis() + 25_000
+            while (System.currentTimeMillis() < end) {
+                if (recLog.lines.any { it.contains("re-sending INVITE (NAT keepalive") }) break
+                Thread.sleep(200)
+            }
+            assertTrue(
+                "no NAT keepalive retransmission in 25 s of ringing: ${recLog.lines}",
+                recLog.lines.any { it.contains("re-sending INVITE (NAT keepalive") },
+            )
+            out.hangup(HangupCause.NORMAL)
+            assertTrue("external leg did not end", awaitState(out, LegState.ENDED, 5))
+        } finally {
+            far.stop()
+            gateway.stop()
+        }
+    }
+
+    @Test
+    fun externalInviteAnsweredAfterTimerBStillConnects() {
+        // Timer B vs the bridge's answer wait: the RFC client-transaction timeout is 32 s,
+        // but a push-woken phone routinely answers later than that. The forward INVITE's
+        // transaction must live as long as the leg can ring (60 s), or the late 200 OK is
+        // silently dropped and the call can never be answered.
+        val gateway = gatewayUa()
+        startServer(gateway)
+        val far = farSideUa(gateway.localPort) { leg ->
+            Thread {
+                Thread.sleep(40_000)
+                leg.answer()
+            }.start()
+        }
+        try {
+            far.start()
+            Thread.sleep(500)
+            val out = gateway.dialExternal("sip:alice@127.0.0.1:${far.localPort}", Party("21629154710"))
+            assertTrue("external leg answered at 40 s did not connect", awaitState(out, LegState.CONNECTED, 60))
+            out.hangup(HangupCause.NORMAL)
+            assertTrue("far side did not end", awaitState(out, LegState.ENDED, 5))
+        } finally {
+            far.stop()
             gateway.stop()
         }
     }
