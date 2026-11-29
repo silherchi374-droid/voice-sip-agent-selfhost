@@ -14,6 +14,14 @@ internal class ClientTransaction(
     private val dest: InetSocketAddress,
     /** Receives provisional and final responses; null means the transaction timed out. */
     private val handler: (SipResponse?) -> Unit,
+    /**
+     * Transaction timeout. Default is the RFC 3261 Timer B (64*T1 = 32 s). A longer value is
+     * needed for the external forward leg: the bridge waits up to 45 s for an answer that
+     * first has to wake a phone via APNs push, so a 32 s transaction would die — and silently
+     * drop the 200 OK — before the bridge stops waiting. The caller passes the leg's own
+     * ring timeout for those INVITEs.
+     */
+    private val timeoutMs: Long = TX_TIMEOUT,
 ) {
     val key: String = txKey(request.topVia?.branch, request.method)
     private val isInvite = request.method == "INVITE"
@@ -29,7 +37,7 @@ internal class ClientTransaction(
     fun start() {
         ua.transport.send(request, dest)
         scheduleRetransmit()
-        timeoutTask = ua.schedule(TX_TIMEOUT) {
+        timeoutTask = ua.schedule(timeoutMs) {
             if (!completed) {
                 completed = true
                 retransmitTask?.cancel(false)
