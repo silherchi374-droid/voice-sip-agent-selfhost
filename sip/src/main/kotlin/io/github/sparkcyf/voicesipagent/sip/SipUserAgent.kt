@@ -675,8 +675,8 @@ class SipUserAgent(
     }
 
     /** Like [sendClient] but to an explicit destination (external-forward INVITE/ACK/BYE). */
-    internal fun sendClientTo(req: SipRequest, dest: InetSocketAddress, handler: (SipResponse?) -> Unit): ClientTransaction {
-        val tx = ClientTransaction(this, req, dest, handler)
+    internal fun sendClientTo(req: SipRequest, dest: InetSocketAddress, timeoutMs: Long = TX_TIMEOUT, handler: (SipResponse?) -> Unit): ClientTransaction {
+        val tx = ClientTransaction(this, req, dest, handler, timeoutMs)
         clientTxs[tx.key] = tx
         tx.start()
         return tx
