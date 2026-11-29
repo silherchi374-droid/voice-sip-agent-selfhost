@@ -16,6 +16,16 @@ import java.net.InetSocketAddress
 import java.util.concurrent.ScheduledFuture
 
 /**
+ * Re-send an unanswered external-forward INVITE this often while it rings. The gateway sits
+ * behind carrier CGNAT; once the first provisional arrives the transaction stops
+ * retransmitting, so the NAT mapping for the forward flow goes idle and can expire during the
+ * APNs push-wake + human answer delay (10-30+ s) — the 200 OK then has nowhere to come back
+ * to and the call can never be answered. 15 s keeps the mapping fresh with margin under a
+ * typical 20-30 s carrier UDP timeout.
+ */
+private const val EXTERNAL_INVITE_KEEPALIVE_MS = 15_000L
+
+/**
  * One INVITE dialog and its RTP stream. Public [io.github.sparkcyf.voicesipagent.voice.CallLeg] methods may be
  * called from any thread; everything else runs on the UA thread.
  */
@@ -47,6 +57,9 @@ internal class SipCall(
     private var cancelPending = false
     private var cancelSent = false
     private var ringTimer: ScheduledFuture<*>? = null
+    /** NAT keepalive for the external leg: re-sends the INVITE while it rings (see below). */
+    private var keepaliveTimer: ScheduledFuture<*>? = null
+    private var keepaliveCount = 0
     /**
      * External-forward calls only: the resolved address of the forwarded-to SIP URI. Dialog
      * requests (ACK/BYE/CANCEL) go there, not to the registered phone / upstream server.
@@ -174,6 +187,7 @@ internal class SipCall(
         log.info("dialing external ${redactNumber(targetUri)} (call $id)")
         sendInvite(null, caller)
         transition(LegState.PROCEEDING)
+        scheduleInviteKeepalive()
         ringTimer = ua.schedule(config.ringTimeoutMs) {
             if (state < LegState.CONNECTED) {
                 log.info("call $id ring timeout")
@@ -200,13 +214,46 @@ internal class SipCall(
         req.headers.remove("Accept")
         inviteReq = req
         val dest = externalDest
-        inviteTx = if (dest != null) ua.sendClientTo(req, dest) { r -> onInviteResponse(req, r) }
+        // The forward INVITE's transaction must outlive the bridge's 45 s answer wait: the
+        // answer first has to wake a phone via APNs push, which routinely takes 10-30+ s, and
+        // the RFC Timer B default (32 s) would kill the transaction — silently dropping a late
+        // 200 OK via onStray2xx — before the bridge stops waiting. Keep it alive as long as
+        // the leg itself can ring.
+        inviteTx = if (dest != null) ua.sendClientTo(req, dest, timeoutMs = config.ringTimeoutMs) { r -> onInviteResponse(req, r) }
             else ua.sendClient(req) { r -> onInviteResponse(req, r) }
+    }
+
+    /**
+     * NAT keepalive for the external forward leg: while the INVITE is unanswered, re-send it
+     * every [EXTERNAL_INVITE_KEEPALIVE_MS]. The re-sent INVITE (same Call-ID/CSeq/branch) is
+     * a retransmission, handled idempotently by the far side — it re-sends its last response.
+     * That does two things the plain transaction cannot: it refreshes the CGNAT mapping for
+     * the forward flow (idle since the first provisional stopped the transaction's own
+     * retransmissions), and it solicits a fresh copy of a 200 OK that was already sent but
+     * lost to a dead mapping. Only for the external leg (the local leg is LAN and answers
+     * fast). Stops on connect/end; end() already moves the leg to ENDED before any CANCEL is
+     * sent, so it can never run after a CANCEL.
+     */
+    private fun scheduleInviteKeepalive() {
+        keepaliveTimer?.cancel(false)
+        keepaliveTimer = ua.schedule(EXTERNAL_INVITE_KEEPALIVE_MS) {
+            if (state == LegState.PROCEEDING || state == LegState.RINGING) {
+                val req = inviteReq
+                val dest = externalDest
+                if (req != null && dest != null) {
+                    keepaliveCount++
+                    log.info("call $id: re-sending INVITE (NAT keepalive #$keepaliveCount)")
+                    ua.sendRawTo(req, dest)
+                }
+                scheduleInviteKeepalive()
+            }
+        }
     }
 
     private fun onInviteResponse(req: SipRequest, r: SipResponse?) {
         if (req !== inviteReq) return
         if (r == null) {
+            log.info("call $id: no response to INVITE (transaction timeout)")
             end(HangupCause.NETWORK_ERROR)
             finish()
             return
@@ -287,7 +334,7 @@ internal class SipCall(
 
     private fun sendDialogTx(req: SipRequest, handler: (SipResponse?) -> Unit) {
         val dest = externalDest
-        if (dest != null) ua.sendClientTo(req, dest, handler) else ua.sendClient(req, handler)
+        if (dest != null) ua.sendClientTo(req, dest, handler = handler) else ua.sendClient(req, handler)
     }
 
     private fun sendCancel() {
@@ -480,6 +527,7 @@ internal class SipCall(
 
     private fun end(cause: HangupCause) {
         ringTimer?.cancel(false)
+        keepaliveTimer?.cancel(false)
         lastMediaStats = mediaStats
         stopMedia()
         transition(LegState.ENDED, cause)
@@ -491,6 +539,7 @@ internal class SipCall(
         if (rtp != null) lastMediaStats = mediaStats
         log.info("call $id finished: $lastMediaStats")
         ringTimer?.cancel(false)
+        keepaliveTimer?.cancel(false)
         stopMedia()
         rtpSocket?.close()
         ua.removeCall(this)
