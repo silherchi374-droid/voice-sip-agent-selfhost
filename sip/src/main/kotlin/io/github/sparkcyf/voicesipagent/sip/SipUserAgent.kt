@@ -10,6 +10,7 @@ import io.github.sparkcyf.voicesipagent.voice.LegDirection
 import io.github.sparkcyf.voicesipagent.voice.Party
 import io.github.sparkcyf.voicesipagent.voice.redactNumber
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.security.SecureRandom
@@ -91,6 +92,8 @@ class SipUserAgent(
     @Volatile var onSipMessage: ((from: InetSocketAddress, body: String) -> Unit)? = null
     /** Full SIP URI (sip:user@ip:port) to reach the registered phone, or null if none. */
     internal fun serverPeerUri(): String? = peerContactUri
+    /** The socket address the registered phone (or upstream server) is reached at, or null if unknown. */
+    internal val serverAddress: InetSocketAddress? get() = if (::serverAddr.isInitialized) serverAddr else null
     /** Domain to use in locally generated URIs (our LAN IP when no account domain is set). */
     internal val selfDomain: String get() = localDomain
 
@@ -621,7 +624,7 @@ class SipUserAgent(
             peerExpiry?.cancel(false)
             peerAor = null; peerContactUri = null
             setStatus(false, "phone unregistered")
-            log.info("phone unregistered (${redactNumber(aorUser)})")
+            log.info("phone unregistered (${redactNumber(aorUser)}) contact=$contactHeader expires=$expires")
         } else {
             val cUser = contactNa?.let { SipUri.parse(it.uri)?.user } ?: aorUser ?: "phone"
             // Reach the phone at the address the REGISTER actually came from (NAT/roaming friendly).
@@ -779,9 +782,40 @@ class SipUserAgent(
         null
     }
 
+    /**
+     * The address to advertise in SDP for a call with [peer] (the socket address the
+     * peer is reached at). The address the OS would use to reach the peer is always
+     * routable back from it — a LAN peer (Linphone on the hotspot) gets the
+     * hotspot-interface IP, an internet peer (Flexisip) the LTE IP. Never returns
+     * 0.0.0.0 unless nothing else exists at all: a 0.0.0.0 connection address tells
+     * a compliant UAC the stream is on hold, so it sends no RTP (rx=0 for the whole
+     * call — the 2026-11-30 one-way-audio defect, when resolveLocal() failed once at
+     * startup and poisoned every later call's SDP). Only IPv4 is ever returned: the
+     * SDP is built as IN IP4, so an IPv6 address would be malformed.
+     */
+    internal fun sdpAddressFor(peer: InetSocketAddress?): String {
+        val routed = peer?.address?.let { localAddressProvider?.invoke(it) ?: routeTo(it) }
+            ?.takeIf { it is Inet4Address }?.hostAddress
+        if (routed != null && routed != "0.0.0.0") return routed
+        if (localIp.isIpv4() && localIp != "0.0.0.0") return localIp
+        resolveLocal()
+        if (localIp.isIpv4() && localIp != "0.0.0.0") return localIp
+        // Last resort: the peer reached us from this address, so it is routable back.
+        val src = peer?.address?.takeIf { it is Inet4Address }?.hostAddress
+        if (src != null && src != "0.0.0.0") return src
+        log.warn("no usable IPv4 address for SDP (peer=$peer); advertising 0.0.0.0")
+        return "0.0.0.0"
+    }
+
+    private fun String.isIpv4(): Boolean = contains('.') && !contains(':')
+
     private fun checkMedia() {
         val now = System.currentTimeMillis()
         calls.values.toList().forEach { it.checkRtpTimeout(now) }
+        // A transient failure at start() leaves localIp 0.0.0.0 and poisons every later
+        // call's SDP until restart; retry until an address is learned (cheap: no DNS,
+        // no traffic — routeTo only connects a socket).
+        if (localIp == "0.0.0.0") resolveLocal()
     }
 
     companion object {
