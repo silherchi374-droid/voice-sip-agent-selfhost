@@ -210,7 +210,7 @@ internal class SipCall(
         // through; a PBX that understands X-VSA-SIMSLOT can honour it).
         line?.let { req.headers.add(SipUserAgent.LINE_HEADER, it.toString()) }
         req.headers.add("Content-Type", "application/sdp")
-        req.body = localSdp(config.codecs.map { it.payloadType to it }, Sdp.DEFAULT_TE_PT, "sendrecv").toByteArray()
+        req.body = localSdp(config.codecs.map { it.payloadType to it }, Sdp.DEFAULT_TE_PT, "sendrecv", externalDest ?: ua.serverAddress).toByteArray()
         req.headers.remove("Accept")
         inviteReq = req
         val dest = externalDest
@@ -285,7 +285,7 @@ internal class SipCall(
             ringTimer?.cancel(false)
             startMedia(paramsFor(answer, codec))
             log.info("call $id connected (${codec.name}): SDP answer ${answer.address}:${answer.port} " +
-                "dir=${answer.direction} send=${rtpParams?.sendEnabled} (our SDP ${ua.localIp}:${rtpSocket?.localPort})")
+                "dir=${answer.direction} send=${rtpParams?.sendEnabled} (our SDP $lastSdpAddress:${rtpSocket?.localPort})")
             transition(LegState.CONNECTED)
             publishMedia(rtp)
             return
@@ -392,7 +392,7 @@ internal class SipCall(
         resp.headers.add("Contact", "<${ua.contactUri()}>")
         ua.addCapabilities(resp)
         resp.headers.add("Content-Type", "application/sdp")
-        resp.body = localSdp(listOf(sdp.payloadFor(codec) to codec), sdp.telephoneEventPt, Sdp.answerDirection(sdp.direction)).toByteArray()
+        resp.body = localSdp(listOf(sdp.payloadFor(codec) to codec), sdp.telephoneEventPt, Sdp.answerDirection(sdp.direction), inviteServerTx?.source).toByteArray()
         tx.onAckTimeout = {
             if (state == LegState.CONNECTED) {
                 log.warn("call $id: 200 OK never ACKed")
@@ -404,7 +404,7 @@ internal class SipCall(
         tx.respond(resp)
         startMedia(paramsFor(sdp, codec))
         log.info("call $id answered (${codec.name}): SDP offer ${sdp.address}:${sdp.port} " +
-            "dir=${sdp.direction} send=${rtpParams?.sendEnabled} (our SDP ${ua.localIp}:${rtpSocket?.localPort})")
+            "dir=${sdp.direction} send=${rtpParams?.sendEnabled} (our SDP $lastSdpAddress:${rtpSocket?.localPort})")
         transition(LegState.CONNECTED)
         publishMedia(rtp)
     }
@@ -465,11 +465,11 @@ internal class SipCall(
             }
             applyRemoteSdp(sdp)
             resp.headers.add("Content-Type", "application/sdp")
-            resp.body = localSdp(listOf(sdp.payloadFor(codec) to codec), sdp.telephoneEventPt, Sdp.answerDirection(sdp.direction)).toByteArray()
+            resp.body = localSdp(listOf(sdp.payloadFor(codec) to codec), sdp.telephoneEventPt, Sdp.answerDirection(sdp.direction), tx.source).toByteArray()
         } else if (cur != null && isInvite) {
             // Offerless re-INVITE: we offer what we have; the answer arrives in the ACK.
             resp.headers.add("Content-Type", "application/sdp")
-            resp.body = localSdp(listOf(cur.payloadType to cur.codec), cur.telephoneEventPt, "sendrecv").toByteArray()
+            resp.body = localSdp(listOf(cur.payloadType to cur.codec), cur.telephoneEventPt, "sendrecv", tx.source).toByteArray()
         }
         if (isInvite) awaitingAck = tx
         tx.respond(resp)
@@ -583,8 +583,13 @@ internal class SipCall(
         rtp = null
     }
 
-    private fun localSdp(codecs: List<Pair<Int, io.github.sparkcyf.voicesipagent.sip.media.AudioCodec>>, tePt: Int?, direction: String): String =
-        Sdp.build(sdpSessionId, sdpVersion++, ua.localIp, rtpSocket?.localPort ?: 0, codecs, tePt, direction)
+    /** The address the last localSdp() call advertised; the answer log prints it. */
+    private var lastSdpAddress: String = "0.0.0.0"
+
+    private fun localSdp(codecs: List<Pair<Int, io.github.sparkcyf.voicesipagent.sip.media.AudioCodec>>, tePt: Int?, direction: String, peer: InetSocketAddress?): String {
+        lastSdpAddress = ua.sdpAddressFor(peer)
+        return Sdp.build(sdpSessionId, sdpVersion++, lastSdpAddress, rtpSocket?.localPort ?: 0, codecs, tePt, direction)
+    }
 
     private fun parseDtmfInfo(req: SipRequest): Pair<Char, Int>? {
         val type = req.contentType ?: return null
