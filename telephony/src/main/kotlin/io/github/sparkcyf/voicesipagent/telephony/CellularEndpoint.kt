@@ -20,6 +20,7 @@ import io.github.sparkcyf.voicesipagent.voice.EndpointStatusListener
 import io.github.sparkcyf.voicesipagent.voice.HangupCause
 import io.github.sparkcyf.voicesipagent.voice.IncomingCallHandler
 import io.github.sparkcyf.voicesipagent.voice.LegDirection
+import io.github.sparkcyf.voicesipagent.voice.LegState
 import io.github.sparkcyf.voicesipagent.voice.Party
 import io.github.sparkcyf.voicesipagent.voice.redactNumber
 import java.util.concurrent.CopyOnWriteArrayList
@@ -103,7 +104,13 @@ class CellularEndpoint(
         statusListeners.forEach { it.onStatusChanged(this, s) }
         if (!ready) main.post {
             if (!status.ready) (legs.values + pending.map { it.leg }).distinct().forEach {
-                it.abortAudio("gateway unavailable: $detail")
+                // A live dialog survives a readiness loss (e.g. the SIP phone's
+                // registration dropping mid-call): REGISTER only routes NEW requests,
+                // so an established call must not be torn down with it. Only legs
+                // still being set up are aborted; a CONNECTED leg ends via its own
+                // hangup, the RTP timeout, or a genuine audio death (which has its
+                // own direct abort path — onAudioLost/onServiceLost).
+                if (it.state != LegState.CONNECTED) it.abortAudio("gateway unavailable: $detail")
             }
         }
     }
