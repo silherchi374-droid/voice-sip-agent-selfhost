@@ -216,13 +216,28 @@ class CellularOwnershipTest {
         verify(call, never()).disconnect()
     }
 
-    @Test fun readinessLossClosesAudioAndRefusesLaterCompletion() {
+    @Test fun readinessLossLeavesConnectedLegAlive() {
         active(); open()
         endpoint.setReadiness(false, "helper unavailable"); drainMain()
+        // A live dialog survives a readiness loss (e.g. the SIP phone's registration
+        // dropping mid-call): only legs still being set up are aborted. The connected
+        // leg keeps its audio tap and is ended by its own hangup, not by readiness.
+        assertEquals(LegState.CONNECTED, leg.state)
+        assertNotNull(leg.media)
+        assertEquals(0, opened!!.closes)
+        verify(call, never()).disconnect()
+        verify(service, never()).setMuted(false)
+    }
+
+    @Test fun readinessLossAbortsLegStillBeingSetUp() {
+        // Inbound call offered but not yet answered: PROCEEDING, not CONNECTED.
+        endpoint.onCallAdded(service, call)
+        assertEquals(LegState.PROCEEDING, leg.state)
+        endpoint.setReadiness(false, "helper unavailable"); drainMain()
         assertEquals(LegState.ENDED, leg.state)
-        assertNull(leg.media)
-        assertEquals(1, opened!!.closes)
-        verify(service).setMuted(false)
+        assertEquals(HangupCause.NETWORK_ERROR, leg.endCause)
+        // A ringing inbound leg is rejected, not disconnected.
+        verify(call).reject(false, null)
     }
 
     @Test fun lossBeforeInstallationDiscardsTheReturningHandle() {
